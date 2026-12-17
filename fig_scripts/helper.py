@@ -26,7 +26,7 @@ def _weights(edges, win, log=False):
 
 
 def reduce_3d_pixelpop(result, windows=None, chunk=100, max_draws=None, logx=('log_mass_1',)):
-    """Stream the joint rate of run `name` into small per-draw summaries.
+    """Stream the joint rate of `result` into small per-draw summaries.
 
     For a run over parameters (a, b, c) the returned dict holds
 
@@ -42,7 +42,6 @@ def reduce_3d_pixelpop(result, windows=None, chunk=100, max_draws=None, logx=('l
     """
     windows = windows or {}
     # g = f['posterior/rates_on_grids/joint_pixelpop_rate']
-    (m1s, qs, chis), full_grid = result.get_rates_on_grids('joint_pixelpop_rate')
     positions, full_grid = result.get_rates_on_grids('joint_pixelpop_rate')
 
     params = ['log_mass_1', 'qs', 'chieffs']
@@ -73,13 +72,12 @@ def reduce_3d_pixelpop(result, windows=None, chunk=100, max_draws=None, logx=('l
             for win in windows.get(p, []):
                 # print('making slab', p, win)
                 w = _weights(edges[p], win, log=p in logx)
-                acc['slab', (p, win)].append(
+                acc.setdefault(('slab', (p, win)), []).append(
                     np.tensordot(R, w, (i + 1, 0)) * width[p])
 
     out = {'params': params, 'edges': edges, 'width': width, 'center': center,
            'plane': {}, 'mean': {}, 'slab': {}, 'marg': {}}
     for (kind, key), chunks in acc.items():
-        print('(kind, key), chunks', (kind, key), type(chunks))
         out[kind][key] = np.concatenate(chunks)
     for (a, b), plane in out['plane'].items():
         out['marg'][a] = plane.sum(2) * width[b]
@@ -121,6 +119,9 @@ def inverse_transform_sample(pdf, x_limits, rng, N=1000, num_interp_points=1000,
 
     return samples
 
+def chi_eff(chi1,chi2,cost1, cost2, q):
+    return(chi1 * cost1 + q * chi2 * cost2) / (1 + q)
+
 def plot_1d_ppd(ax,x,y,color,alpha=0.4,ds="default", label=None, filled=True, med=True, **kwargs):
     if med:
         ax.plot(x,np.median(y,axis=0),color=color,ds=ds, label=label,**kwargs)
@@ -139,3 +140,5 @@ def plot_1d_ppd(ax,x,y,color,alpha=0.4,ds="default", label=None, filled=True, me
         outer_linewidth = None #thickest outlines if not filled
         ax.hist([],color=color,label=label)
     ax.plot(x,np.percentile(y,[5,95],axis=0).T,color=color,lw=outer_linewidth,ds=ds,**kwargs)
+
+    
