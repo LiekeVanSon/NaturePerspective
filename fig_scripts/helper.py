@@ -1,7 +1,9 @@
 """Convenient helper functions"""
 import numpy as np
+import pandas as pd
 from popsummary import PopulationResult
 from scipy.integrate import cumulative_trapezoid
+from scipy.interpolate import interp1d
 
 def open_popsummary(analysis_name):
     path = f"../data/{analysis_name}.h5"
@@ -141,4 +143,116 @@ def plot_1d_ppd(ax,x,y,color,alpha=0.4,ds="default", label=None, filled=True, me
         ax.hist([],color=color,label=label)
     ax.plot(x,np.percentile(y,[5,95],axis=0).T,color=color,lw=outer_linewidth,ds=ds,**kwargs)
 
+
+def madau_dickinson_sfrd(z,alpha=2.7,zp=1.9,beta=5.6,local_rate=0.015):
+    """Madau & Dickinson 2014 SFRD in units of Msun/yr/Mpc^3"""
+    return local_rate * (1 + z) ** alpha / (1 + ((1 + z) / (1 + zp)) ** beta)
+
+
+# define Madau-Fragos metallicity evolution
+def madau_fragos_metallicity(z, plaw=1.34, intercept=0.153, factor=0.074):
+    """
+    Madau & Fragos 2017 metallicity evolution in units of Zsun
+
+    Returns the mean metallicity log10(Z/Zsun) as a function of redshift z.
+    """
+    return intercept - factor * z**plaw
+
+
+def power_law_cluster_mass_function(m, alpha=-2):
+    """
+    Power-law cluster mass function.
+
+    dN/dM ~ M^alpha
+    """
+    return m**alpha
+
+def gaussian(x, mu, sigma):
+    return (1 / (sigma * np.sqrt(2 * np.pi))) * np.exp(
+        -0.5 * ((x - mu) / sigma) ** 2
+    )
+
+def process_cmc_data(fname, cosmology):
+    # load CMC catalog result
+    df = pd.read_csv(fname, delimiter=" ")
+
+    df.columns = [col.split(")")[1] for col in df.columns]
+    ma = df['m1']
+    mb = df['m2']
+    m1 = np.where(ma>mb,ma,mb)
+    m2 = np.where(ma<mb,ma,mb)
+    df['m1'] = m1
+    df['m2'] = m2
+
+    # resample it to follow a fiducial SFR and metalicity distribution
+    z_vals = np.linspace(0, 10, 100000)
+    lookback_times = cosmology.lookback_time(z_vals).to("Myr").value
+    lookback_time_Myr_to_z = interp1d(lookback_times, z_vals, bounds_error=True)
+    N_samples = int(1e4)
+
+    np_rng = np.random.default_rng()
+    birth_z_samples =inverse_transform_sample(
+        pdf=madau_dickinson_sfrd,
+        x_limits=[0, 10],
+        rng=np_rng,
+        num_interp_points=len(z_vals),
+        N=N_samples,    
+    )
+    birth_lookback_times = cosmology.lookback_time(birth_z_samples).to("Myr").value
+    # augment grid by uniformly sampling CMC cluster models 
+    birth_models = np_rng.integers(1, 149, size=N_samples)  # CMC models 1-148
+
+    # compute redshifts for all mergers
+    df_list = []
+
+    for birth_lookback_time, birth_z, birth_model in zip(
+        birth_lookback_times, birth_z_samples, birth_models
+    ):
+        # loop through all bbh mergers in df that matches birth_model
+        model_specific_df = df[df["model"] == birth_model].copy()
+        # only keep bbhs that merged after the birth time considered 
+        # (so they could plausibly come from that cluster). 
+        # To do this, drop all rows with t_merge(Myr) > birth_lookback_time
+        model_specific_df = model_specific_df[
+            model_specific_df["t_merge(Myr"] <= birth_lookback_time
+        ]
+        model_specific_df["birth_z"] = birth_z
+        model_specific_df["merger_z"] = lookback_time_Myr_to_z(
+            birth_lookback_time - model_specific_df["t_merge(Myr"]
+        )
+
+        df_list.append(model_specific_df)
+
+    out = pd.concat(df_list, ignore_index=True)
+
+    # Calculate Chieff, assuming everything has isotropic spin tilts
+    out["mass_ratio"] = out["m2"]/out["m1"]
+    out["cost1"] = np_rng.uniform(-1,1,len(out))
+    out["cost2"] = np_rng.uniform(-1,1,len(out))
+    out["chieff"] = chi_eff(out['spin1'],out['spin2'],out['cost1'],out['cost2'],out['mass_ratio'])
+
+    return out
+
+def add_fiducial_cmc_weights(cmc_df,cosmology,inplace=False):
+    def _main(df):
+        # weigh metalicity with gaussian centered on Z-specifc SFR
+        df["metallicity_weight"] = gaussian(
+            np.log10(df["Z"] / 0.02),
+            mu=madau_fragos_metallicity(df["birth_z"]),
+            sigma=0.4,
+        )
+        # mass weights according to a power law - (could switch this to schecter fn?)
+        df["mass_weight"] = power_law_cluster_mass_function(df["N(x10^5"])
+        # redshift weight - unif in comoving volume in addition to SFR (done above)
+        df["cosmo_weight"] = cosmology.differential_comoving_volume(df["merger_z"]).to(
+            "Gpc3/sr"
+        ).value / (1 + df["merger_z"])
+        df["total_weight"] = (
+            df["mass_weight"] * df["cosmo_weight"] * df["metallicity_weight"]
+        )
+    if inplace:
+        return _main(cmc_df)
+    else:
+        out = cmc_df.copy()
+        return _main(out)
     
